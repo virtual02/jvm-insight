@@ -18,6 +18,11 @@ jvminsight:
   max-samples-per-second: 2000
   # SSE 推送间隔
   push-interval-ms: 1000
+  trace:
+    # 关闭后不再生成调用树，耗时统计（L1）不受影响
+    enabled: true
+    # 内存里保留最近多少条完整调用树
+    keep: 100
 
 logging:
   level:

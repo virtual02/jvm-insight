@@ -67,11 +67,39 @@
   tr:last-child td { border-bottom: none; }
   .tag { font-size: 11px; padding: 2px 7px; border-radius: 6px; background: rgba(34, 211, 238, .12); color: var(--cyan); }
   .tag.bad { background: rgba(239, 68, 68, .14); color: #fca5a5; }
+  .tag.amber { background: rgba(245, 158, 11, .16); color: #fbbf24; }
+  .trace-wrap { display: grid; grid-template-columns: 208px minmax(0, 1fr) 264px; gap: 16px; }
+  .trace-list { display: flex; flex-direction: column; gap: 6px; max-height: 348px; overflow: auto; }
+  .tr-item {
+    padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer;
+    font-size: 12px; color: var(--muted); background: rgba(19, 31, 51, .65);
+  }
+  .tr-item:hover { border-color: #2c4266; color: var(--text); }
+  .tr-item.active { border-color: var(--cyan); color: var(--text); background: rgba(34, 211, 238, .08); }
+  .tr-item b { color: var(--text); font-weight: 600; }
+  .tr-meta { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+  .trace-tree { max-height: 348px; overflow: auto; }
+  .trow { display: flex; align-items: center; gap: 10px; padding: 4px 0; border-bottom: 1px dashed rgba(29, 43, 69, .55); }
+  .trow:last-child { border-bottom: none; }
+  .tname { flex: 0 0 286px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px/1.6 Consolas, "Cascadia Mono", monospace; color: #cbd6e6; }
+  .tname.root { color: #fff; font-weight: 600; }
+  .ttrack { flex: 1; height: 13px; background: rgba(29, 43, 69, .6); border-radius: 3px; overflow: hidden; }
+  .ttrack i { display: block; height: 100%; border-radius: 3px; }
+  .ttotal { flex: 0 0 76px; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .tself { flex: 0 0 82px; text-align: right; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .trace-side { font-size: 12px; color: var(--muted); border-left: 1px solid var(--line); padding-left: 14px; }
+  .trace-side b { color: var(--text); font-weight: 600; }
+  .side-row { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; border-bottom: 1px dashed rgba(29, 43, 69, .55); }
+  .folded { margin-top: 10px; font: 10.5px/1.75 Consolas, "Cascadia Mono", monospace; color: #9fb3cc; word-break: normal; overflow-wrap: break-word; }
+  .folded em { color: var(--muted); font-style: normal; display: block; margin-bottom: 4px; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 11px; }
+  .empty { color: var(--muted); font-size: 12px; padding: 12px 0; }
   footer { color: var(--muted); font-size: 11.5px; padding: 4px 26px 26px; text-align: center; }
   code { color: #9fb3cc; }
   @media (max-width: 1100px) {
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .grid, .grid-2 { grid-template-columns: 1fr; }
+    .trace-wrap { grid-template-columns: 1fr; }
+    .trace-side { border-left: none; padding-left: 0; }
   }
 </style>
 </head>
@@ -82,6 +110,7 @@
   <span class="pill"><i class="dot" id="sseDot"></i><span id="sseState">连接中</span></span>
   <span class="pill" id="windowPill">窗口 —</span>
   <span class="pill" id="p95Pill">P95 —</span>
+  <span class="pill" id="tracePill">调用树 —</span>
 </header>
 
 <main>
@@ -136,10 +165,19 @@
       </div>
     </div>
   </section>
+
+  <section class="card">
+    <h2 class="chart-title">调用树<em id="traceSub">最近一次请求的方法级耗时 · 柱长为占该请求总时长的比例 · self = 自身耗时</em></h2>
+    <div class="trace-wrap">
+      <div class="trace-list" id="traceList"></div>
+      <div class="trace-tree" id="traceTree"><div class="empty">等待请求…</div></div>
+      <div class="trace-side" id="traceSide"></div>
+    </div>
+  </section>
 </main>
 
 <footer>
-  <span id="footNote">窗口 60 秒 · 每秒一个点 · 整帧快照经 SSE 推送 · 分位数由桶内原始样本排序求得</span>
+  <span id="footNote">窗口 60 秒 · 每秒一个点 · 整帧快照经 SSE 推送 · 分位数由桶内原始样本排序求得 · 调用树按请求折叠，响应头 X-Trace-Id 可回查</span>
   <span id="debugNote"></span>
 </footer>
 
@@ -304,6 +342,132 @@ if (params.get('static') === '1') {
       console.error(e);
     }
   };
+}
+
+// —— L2：调用树 ——
+const traceState = { items: [], currentId: null, pinned: false };
+
+function fmtMs(v) {
+  const n = v || 0;
+  if (n > 0 && n < 0.01) return '<0.01';
+  if (n > 0 && n < 1) return n.toFixed(3);
+  return n.toFixed(2);
+}
+function shortRoute(route) {
+  return (route || '').replace(/^(GET|POST|PUT|DELETE) /, '');
+}
+function depthColor(depth) {
+  return [palette.blue, palette.cyan, palette.green, palette.amber, '#a78bfa'][Math.min(depth, 4)];
+}
+
+function renderTraceList() {
+  const box = document.getElementById('traceList');
+  if (!traceState.items.length) {
+    box.innerHTML = '<div class="empty">还没有采样到调用树</div>';
+    return;
+  }
+  box.innerHTML = traceState.items.map(t => {
+    const active = t.traceId === traceState.currentId ? ' active' : '';
+    const flag = t.failed ? ' <span class="tag bad">5xx</span>' : '';
+    return '<div class="tr-item' + active + '" data-id="' + t.traceId + '">'
+      + '<div class="tr-meta"><b>' + shortRoute(t.route) + '</b><span>' + fmtMs(t.totalMs) + ' ms</span></div>'
+      + '<div class="tr-meta"><span>' + t.traceId + '</span><span>' + t.spanCount + ' 节点' + flag + '</span></div>'
+      + '</div>';
+  }).join('');
+  box.querySelectorAll('.tr-item').forEach(el => {
+    el.addEventListener('click', () => {
+      // 手动选过就钉住，避免下一次轮询把视线抢走
+      traceState.currentId = el.dataset.id;
+      traceState.pinned = true;
+      renderTraceList();
+      loadTrace(el.dataset.id);
+    });
+  });
+}
+
+function renderTree(trace) {
+  const nodes = trace.nodes || [];
+  const box = document.getElementById('traceTree');
+  if (!nodes.length) {
+    box.innerHTML = '<div class="empty">这条 trace 没有节点</div>';
+    return;
+  }
+  const rootMs = Math.max(0.001, nodes[0].totalMs || trace.totalMs);
+  box.innerHTML = nodes.map(n => {
+    const pct = Math.max(2, Math.min(100, (n.totalMs / rootMs) * 100));
+    const hot = (n.selfMs >= 2 && n.selfMs / rootMs >= 0.3) ? ' <span class="tag amber">热点</span>' : '';
+    return '<div class="trow">'
+      + '<div class="tname' + (n.depth === 0 ? ' root' : '') + '" style="padding-left:' + (n.depth * 18) + 'px" title="' + n.name + '">'
+      + n.name + hot + '</div>'
+      + '<div class="ttrack"><i style="width:' + pct.toFixed(1) + '%;background:' + depthColor(n.depth) + '"></i></div>'
+      + '<div class="ttotal">' + fmtMs(n.totalMs) + ' ms</div>'
+      + '<div class="tself">self ' + fmtMs(n.selfMs) + '</div>'
+      + '</div>';
+  }).join('');
+}
+
+function renderSide(trace) {
+  const nodes = trace.nodes || [];
+  const leaves = nodes.filter(n => n.children === 0).sort((a, b) => b.selfMs - a.selfMs).slice(0, 2);
+  const status = trace.failed ? '<span class="tag bad">5xx 失败</span>' : '<span class="tag">正常</span>';
+  // 折叠栈在分号处折行：<wbr> 提供一个换行点，避免把类名从中间截断
+  const folded = (trace.folded || []).slice(0, 3).map(line => line.replace(/;/g, ';<wbr>')).join('<br>');
+  document.getElementById('traceSide').innerHTML =
+      '<div class="side-row"><span>trace</span><b>' + trace.traceId + '</b></div>'
+    + '<div class="side-row"><span>路由</span><b>' + shortRoute(trace.route) + '</b></div>'
+    + '<div class="side-row"><span>总耗时</span><b>' + fmtMs(trace.totalMs) + ' ms</b></div>'
+    + '<div class="side-row"><span>节点 / 状态</span><b>' + nodes.length + ' 个 · ' + status + '</b></div>'
+    + leaves.map((n, i) => '<div class="side-row" style="flex-direction:column;align-items:flex-start;gap:2px">'
+        + '<span>最慢自身 ' + (i + 1) + '</span><b>' + n.name + ' · ' + fmtMs(n.selfMs) + ' ms</b></div>').join('')
+    + '<div class="folded"><em>折叠栈（火焰图输入，L4 直接复用）</em>' + (folded || '—') + '</div>';
+}
+
+async function loadTrace(id) {
+  try {
+    const res = await fetch('/observe/traces/' + encodeURIComponent(id));
+    if (!res.ok) return;
+    const trace = await res.json();
+    renderTree(trace);
+    renderSide(trace);
+  } catch (e) {
+    // 观测面出错不影响看板其它区域
+  }
+}
+
+async function refreshTraceList() {
+  try {
+    const data = await (await fetch('/observe/traces?limit=8')).json();
+    const pill = document.getElementById('tracePill');
+    if (pill) pill.textContent = '调用树 ' + (data.stored || 0) + '/' + (data.keep || 0) + (data.enabled ? '' : ' 关');
+    traceState.items = data.items || [];
+    if (!traceState.items.length) {
+      renderTraceList();
+      return;
+    }
+    const stillThere = traceState.items.some(t => t.traceId === traceState.currentId);
+    // 没被手动钉住时永远看最新一条，标题写的就是"最近一次请求"
+    const chosen = (!traceState.pinned || !stillThere)
+      ? traceState.items[0].traceId
+      : traceState.currentId;
+
+    if (chosen !== traceState.currentId) {
+      traceState.currentId = chosen;
+      renderTraceList();
+      await loadTrace(chosen);
+    } else {
+      renderTraceList();
+    }
+  } catch (e) {
+    // 忽略：下一轮再试
+  }
+}
+
+refreshTraceList();
+if (params.get('static') === '1') {
+  // 静态快照只取一帧树，不轮询
+  document.getElementById('traceSub').textContent = '最近请求的方法级耗时 · 柱长为占该请求总时长比例 · self = 自身耗时';
+} else {
+  setInterval(refreshTraceList, 3500);
 }
 
 window.addEventListener('resize', () => {
