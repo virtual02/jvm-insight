@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JVM Insight · 接口耗时观测</title>
+<style>
+  :root {
+    --bg: #080d16;
+    --panel: #0f1726;
+    --panel-2: #131f33;
+    --line: #1d2b45;
+    --text: #e6edf7;
+    --muted: #7f8ea8;
+    --cyan: #22d3ee;
+    --blue: #3b82f6;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(1200px 600px at 10% -10%, #12233b 0%, var(--bg) 60%);
+    color: var(--text);
+    font: 14px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    min-height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; gap: 18px;
+    padding: 18px 26px; border-bottom: 1px solid var(--line);
+    background: rgba(8, 13, 22, .75); position: sticky; top: 0; z-index: 10;
+    backdrop-filter: blur(6px);
+  }
+  header h1 { font-size: 17px; margin: 0; letter-spacing: .4px; }
+  header h1 span { color: var(--cyan); }
+  .meta { color: var(--muted); font-size: 12px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 11px; border-radius: 999px; font-size: 12px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--muted);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.off { background: var(--red); }
+  main { padding: 20px 26px 40px; display: grid; gap: 16px; max-width: 1560px; margin: 0 auto; }
+  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+  .card {
+    background: linear-gradient(180deg, var(--panel-2), var(--panel));
+    border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px;
+  }
+  .kpi-label { color: var(--muted); font-size: 12px; letter-spacing: .3px; }
+  .kpi-value { font-size: 30px; font-weight: 650; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .kpi-sub { color: var(--muted); font-size: 11.5px; margin-top: 4px; }
+  .kpi-value.warn { color: var(--amber); }
+  .kpi-value.bad { color: var(--red); }
+  .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .chart-title { font-size: 13px; margin: 0 0 10px; color: #cbd6e6; font-weight: 600; }
+  .chart-title em { color: var(--muted); font-style: normal; font-size: 11px; margin-left: 8px; }
+  .chart { height: 250px; }
+  .chart.tall { height: 280px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 500; font-size: 11.5px; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tr:last-child td { border-bottom: none; }
+  .tag { font-size: 11px; padding: 2px 7px; border-radius: 6px; background: rgba(34, 211, 238, .12); color: var(--cyan); }
+  .tag.bad { background: rgba(239, 68, 68, .14); color: #fca5a5; }
+  footer { color: var(--muted); font-size: 11.5px; padding: 4px 26px 26px; text-align: center; }
+  code { color: #9fb3cc; }
+  @media (max-width: 1100px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid, .grid-2 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>JVM <span>Insight</span> · 接口耗时观测</h1>
+  <span class="meta" id="jvmMeta">Java —</span>
+  <span class="pill"><i class="dot" id="sseDot"></i><span id="sseState">连接中</span></span>
+  <span class="pill" id="windowPill">窗口 —</span>
+  <span class="pill" id="p95Pill">P95 —</span>
+</header>
+
+<main>
+  <section class="kpis">
+    <div class="card">
+      <div class="kpi-label">窗口请求数</div>
+      <div class="kpi-value" id="kpiTotal">—</div>
+      <div class="kpi-sub" id="kpiTotalSub">最近 — 秒</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">吞吐</div>
+      <div class="kpi-value" id="kpiQps">—</div>
+      <div class="kpi-sub">请求数 ÷ 窗口秒数</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">延迟 P95</div>
+      <div class="kpi-value" id="kpiP95">—</div>
+      <div class="kpi-sub" id="kpiP95Sub">整窗口分位</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">错误率</div>
+      <div class="kpi-value" id="kpiErr">—</div>
+      <div class="kpi-sub" id="kpiErrSub">失败 / 总请求</div>
+    </div>
+  </section>
+
+  <section class="grid">
+    <div class="card">
+      <h2 class="chart-title">每秒请求数<em>按秒一个点，柱高为当秒到达的请求</em></h2>
+      <div class="chart tall" id="chartThroughput"></div>
+    </div>
+    <div class="card">
+      <h2 class="chart-title">耗时分布<em>整窗口样本，毫秒分桶</em></h2>
+      <div class="chart tall" id="chartHist"></div>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="card">
+      <h2 class="chart-title">慢接口 Top<em>按 P95 排序，取前 6</em></h2>
+      <div class="chart" id="chartRoutes"></div>
+    </div>
+    <div class="card">
+      <h2 class="chart-title">路由明细<em>路由维度自进程启动累计</em></h2>
+      <div style="max-height:250px;overflow:auto">
+        <table>
+          <thead>
+            <tr><th>路由</th><th class="num">请求</th><th class="num">平均</th><th class="num">P95</th><th class="num">最大</th><th class="num">错误</th></tr>
+          </thead>
+          <tbody id="routeTable"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span id="footNote">窗口 60 秒 · 每秒一个点 · 整帧快照经 SSE 推送 · 分位数由桶内原始样本排序求得</span>
+  <span id="debugNote"></span>
+</footer>
+
+<script src="/vendor/echarts.min.js"></script>
+<script>
+const palette = {
+  cyan: '#22d3ee', blue: '#3b82f6', green: '#22c55e',
+  amber: '#f59e0b', red: '#ef4444', muted: '#7f8ea8', line: '#1d2b45'
+};
+const axisCommon = {
+  axisLine: { lineStyle: { color: palette.line } },
+  axisLabel: { color: palette.muted, fontSize: 11 },
+  splitLine: { lineStyle: { color: 'rgba(29,43,69,.65)' } }
+};
+const tooltipCommon = {
+  backgroundColor: 'rgba(15,23,38,.95)',
+  borderColor: palette.line,
+  textStyle: { color: '#e6edf7', fontSize: 12 }
+};
+
+const chartThroughput = echarts.init(document.getElementById('chartThroughput'));
+const chartHist = echarts.init(document.getElementById('chartHist'));
+const chartRoutes = echarts.init(document.getElementById('chartRoutes'));
+
+function hm(t) {
+  const d = new Date(t * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+function fmt(v, unit) {
+  if (v === null || v === undefined || Number.isNaN(v)) return '—';
+  return (Math.round(v * 100) / 100) + (unit || '');
+}
+
+function render(snap) {
+  const points = snap.points || [];
+  const labels = points.map(p => hm(p.t));
+
+  // KPI
+  document.getElementById('kpiTotal').textContent = snap.total;
+  document.getElementById('kpiTotalSub').textContent = '最近 ' + snap.windowSeconds + ' 秒';
+  document.getElementById('kpiQps').textContent = fmt(snap.qps);
+  document.getElementById('kpiQps').className = 'kpi-value';
+  const p95El = document.getElementById('kpiP95');
+  p95El.textContent = fmt(snap.p95Ms, ' ms');
+  p95El.className = 'kpi-value' + (snap.p95Ms > 200 ? ' warn' : '');
+  document.getElementById('kpiP95Sub').textContent = snap.p95Exact ? '桶内原始样本精确值' : '样本超限，采样估计';
+  const errEl = document.getElementById('kpiErr');
+  errEl.textContent = fmt(snap.errRate, '%');
+  errEl.className = 'kpi-value' + (snap.errRate > 5 ? ' bad' : '');
+  document.getElementById('kpiErrSub').textContent = snap.errors + ' / ' + snap.total + ' 失败';
+
+  document.getElementById('windowPill').textContent = '窗口 ' + snap.windowSeconds + 's · 路由 ' + snap.routeCount;
+  document.getElementById('p95Pill').textContent = '平均 ' + fmt(snap.avgMs, 'ms');
+
+  // 吞吐
+  chartThroughput.setOption({
+    animation: false,
+    grid: { left: 48, right: 20, top: 26, bottom: 28 },
+    tooltip: Object.assign({ trigger: 'axis' }, tooltipCommon),
+    legend: { data: ['成功', '失败'], textStyle: { color: palette.muted }, right: 10, top: 0, itemWidth: 10, itemHeight: 10 },
+    xAxis: Object.assign({ type: 'category', data: labels, axisTick: { show: false } }, axisCommon),
+    yAxis: Object.assign({ type: 'value', name: 'req/s', nameTextStyle: { color: palette.muted, fontSize: 11 } }, axisCommon),
+    series: [
+      {
+        name: '成功', type: 'bar', stack: 'req', barWidth: '62%',
+        itemStyle: { color: palette.green, borderRadius: [0, 0, 0, 0] },
+        data: points.map(p => Math.max(0, p.count - p.errors))
+      },
+      {
+        name: '失败', type: 'bar', stack: 'req', barWidth: '62%',
+        itemStyle: { color: palette.red },
+        data: points.map(p => p.errors)
+      }
+    ]
+  }, true);
+
+  // 耗时分布
+  const histKeys = Object.keys(snap.hist || {});
+  const histVals = histKeys.map(k => snap.hist[k]);
+  chartHist.setOption({
+    animation: false,
+    grid: { left: 84, right: 40, top: 10, bottom: 24 },
+    tooltip: Object.assign({ trigger: 'axis', axisPointer: { type: 'shadow' } }, tooltipCommon),
+    xAxis: Object.assign({ type: 'value' }, axisCommon),
+    yAxis: Object.assign({ type: 'category', data: histKeys, axisTick: { show: false } }, axisCommon),
+    series: [{
+      type: 'bar', barWidth: '58%',
+      itemStyle: {
+        color: params => {
+          const idx = params.dataIndex;
+          const ratio = idx / Math.max(1, histKeys.length - 1);
+          return ratio < 0.45 ? palette.cyan : (ratio < 0.7 ? palette.amber : palette.red);
+        },
+        borderRadius: [0, 4, 4, 0]
+      },
+      label: { show: true, position: 'right', color: palette.muted, fontSize: 11 },
+      data: histVals
+    }]
+  }, true);
+
+  // 慢接口 Top
+  const routes = (snap.routes || []).slice(0, 6).reverse();
+  chartRoutes.setOption({
+    animation: false,
+    grid: { left: 110, right: 46, top: 10, bottom: 24 },
+    tooltip: Object.assign({ trigger: 'axis', axisPointer: { type: 'shadow' } }, tooltipCommon),
+    xAxis: Object.assign({ type: 'value', name: 'ms', nameTextStyle: { color: palette.muted, fontSize: 11 } }, axisCommon),
+    yAxis: Object.assign({ type: 'category', data: routes.map(r => r.route), axisTick: { show: false } }, axisCommon),
+    series: [{
+      type: 'bar', barWidth: '55%',
+      itemStyle: { color: palette.blue, borderRadius: [0, 4, 4, 0] },
+      label: { show: true, position: 'right', color: palette.muted, fontSize: 11, formatter: p => p.value + ' ms' },
+      data: routes.map(r => r.p95Ms)
+    }]
+  }, true);
+
+  // 路由表
+  const rows = (snap.routes || []).slice(0, 12).map(r => {
+    const errTag = r.errors > 0 ? '<span class="tag bad">' + r.errors + '</span>' : '<span class="tag">0</span>';
+    return '<tr><td><code>' + r.route + '</code></td>'
+      + '<td class="num">' + r.count + '</td>'
+      + '<td class="num">' + fmt(r.avgMs) + '</td>'
+      + '<td class="num">' + fmt(r.p95Ms) + '</td>'
+      + '<td class="num">' + fmt(r.maxMs) + '</td>'
+      + '<td class="num">' + errTag + '</td></tr>';
+  }).join('');
+  document.getElementById('routeTable').innerHTML = rows || '<tr><td colspan="6" style="color:#7f8ea8">还没有请求</td></tr>';
+}
+
+function setSse(on, text) {
+  document.getElementById('sseDot').className = 'dot ' + (on ? 'on' : 'off');
+  document.getElementById('sseState').textContent = text;
+}
+
+fetch('/observe/status').then(r => r.json()).then(s => {
+  document.getElementById('jvmMeta').textContent = 'Java ' + s.javaVersion + ' · 采样上限 ' + s.sampleLimit + '/秒 · 推送 ' + s.pushIntervalMs + 'ms';
+}).catch(() => {});
+
+// 先同步取一帧再连 SSE：即使推送断掉（或页面被静态截图），页面也不是一片“—”
+fetch('/observe/series').then(r => r.json()).then(render).catch(() => {});
+
+let frames = 0;
+const params = new URLSearchParams(location.search);
+
+// ?static=1 时不建 SSE：无头截图 / 只想看一张快照的场合，长连接会让截图工具一直等下去
+if (params.get('static') === '1') {
+  setSse(false, '静态快照');
+} else {
+  const source = new EventSource('/observe/stream');
+  source.onopen = () => setSse(true, '实时连接');
+  source.onerror = () => setSse(false, '已断开，重连中');
+  source.onmessage = event => {
+    try {
+      const snap = JSON.parse(event.data);
+      render(snap);
+      frames++;
+      if (params.get('debug') === '1') {
+        document.getElementById('debugNote').textContent = ' · 已收 ' + frames + ' 帧 · 末点 ' + JSON.stringify(snap.points[snap.points.length - 1]);
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+}
+
+window.addEventListener('resize', () => {
+  chartThroughput.resize(); chartHist.resize(); chartRoutes.resize();
+});
+</script>
+</body>
+</html>
