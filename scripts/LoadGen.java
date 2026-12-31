@@ -22,8 +22,8 @@ public class LoadGen {
         int threads = args.length > 1 ? Integer.parseInt(args[1]) : 12;
         int seconds = args.length > 2 ? Integer.parseInt(args[2]) : 60;
 
-        String[] paths = {"/api/fast", "/api/normal", "/api/slow", "/api/flaky"};
-        int[] weights = {40, 35, 15, 10};
+        String[] paths = {"/api/fast", "/api/normal", "/api/slow", "/api/flaky", "/api/async"};
+        int[] weights = {37, 30, 15, 10, 8};
 
         HttpClient client = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_1_1)

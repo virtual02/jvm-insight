@@ -93,6 +93,23 @@
   .folded { margin-top: 10px; font: 10.5px/1.75 Consolas, "Cascadia Mono", monospace; color: #9fb3cc; word-break: normal; overflow-wrap: break-word; }
   .folded em { color: var(--muted); font-style: normal; display: block; margin-bottom: 4px; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 11px; }
   .empty { color: var(--muted); font-size: 12px; padding: 12px 0; }
+  .pool-kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .pk {
+    border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px;
+    background: rgba(19, 31, 51, .55);
+  }
+  .pk span { display: block; color: var(--muted); font-size: 11.5px; }
+  .pk b { font-size: 19px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .pk b.warn { color: var(--amber); }
+  .pk b.bad { color: var(--red); }
+  .thread-wrap { margin-top: 12px; max-height: 360px; overflow: auto; }
+  .thread-wrap td { font-size: 12px; }
+  .thread-wrap td.frame { font-family: Consolas, "Cascadia Mono", monospace; font-size: 11.5px; color: #9fb3cc; }
+  .thread-wrap td.frame.hot { color: #fca5a5; }
+  .thread-wrap tr.busy td:first-child { color: var(--cyan); }
+  @media (max-width: 1100px) {
+    .pool-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
   footer { color: var(--muted); font-size: 11.5px; padding: 4px 26px 26px; text-align: center; }
   code { color: #9fb3cc; }
   @media (max-width: 1100px) {
@@ -111,6 +128,7 @@
   <span class="pill" id="windowPill">窗口 —</span>
   <span class="pill" id="p95Pill">P95 —</span>
   <span class="pill" id="tracePill">调用树 —</span>
+  <span class="pill" id="poolPill">线程池 —</span>
 </header>
 
 <main>
@@ -174,10 +192,37 @@
       <div class="trace-side" id="traceSide"></div>
     </div>
   </section>
+
+  <section class="card">
+    <h2 class="chart-title">线程与并发<em id="poolSub">有界线程池 8 线程 + 32 队列 · 每秒采样活跃与积压 · 栈顶停留每 500ms 采样一次</em></h2>
+    <div class="pool-kpis">
+      <div class="pk"><span>活跃 / 容量</span><b id="pkActive">—</b></div>
+      <div class="pk"><span>队列积压</span><b id="pkQueue">—</b></div>
+      <div class="pk"><span>拒绝累计</span><b id="pkReject">—</b></div>
+      <div class="pk"><span>长阻塞线程</span><b id="pkStuck">—</b></div>
+      <div class="pk"><span>排队 P95</span><b id="pkWait">—</b></div>
+    </div>
+    <div class="grid">
+      <div>
+        <div class="chart" id="chartPool"></div>
+      </div>
+      <div>
+        <div class="chart" id="chartStates"></div>
+      </div>
+    </div>
+    <div class="thread-wrap">
+      <table>
+        <thead>
+          <tr><th>线程（前 8 条热点）</th><th>状态</th><th>栈顶（BLOCKED ≥ 1s 标红）</th><th class="num">停留</th></tr>
+        </thead>
+        <tbody id="threadTable"></tbody>
+      </table>
+    </div>
+  </section>
 </main>
 
 <footer>
-  <span id="footNote">窗口 60 秒 · 每秒一个点 · 整帧快照经 SSE 推送 · 分位数由桶内原始样本排序求得 · 调用树按请求折叠，响应头 X-Trace-Id 可回查</span>
+  <span id="footNote">窗口 60 秒 · 每秒一个点 · 整帧快照经 SSE 推送 · 分位数由桶内原始样本排序求得 · 调用树按请求折叠，响应头 X-Trace-Id 可回查 · 并发面板采样间隔 1s / 栈顶 500ms</span>
   <span id="debugNote"></span>
 </footer>
 
@@ -201,6 +246,8 @@ const tooltipCommon = {
 const chartThroughput = echarts.init(document.getElementById('chartThroughput'));
 const chartHist = echarts.init(document.getElementById('chartHist'));
 const chartRoutes = echarts.init(document.getElementById('chartRoutes'));
+const chartPool = echarts.init(document.getElementById('chartPool'));
+const chartStates = echarts.init(document.getElementById('chartStates'));
 
 function hm(t) {
   const d = new Date(t * 1000);
@@ -462,6 +509,111 @@ async function refreshTraceList() {
   }
 }
 
+// —— L3：线程与并发 ——
+function renderConcurrency(data) {
+  const pool = data.pool || {};
+  const series = data.series || [];
+  const states = data.states || {};
+  const threads = data.threads || [];
+
+  const setKpi = (id, text, cls) => {
+    const el = document.getElementById(id);
+    el.textContent = text;
+    el.className = cls || '';
+  };
+  setKpi('pkActive', (pool.active ?? 0) + ' / ' + (pool.max ?? 0),
+      pool.active >= (pool.max ?? 99) ? 'warn' : '');
+  setKpi('pkQueue', (pool.queue ?? 0) + ' / ' + (pool.queueCapacity ?? 0),
+      pool.queue >= (pool.queueCapacity ?? 99) ? 'bad' : (pool.queue > 0 ? 'warn' : ''));
+  setKpi('pkReject', String(pool.rejected ?? 0), (pool.rejected ?? 0) > 0 ? 'bad' : '');
+  setKpi('pkStuck', String(data.longBusy ?? 0), (data.longBusy ?? 0) > 0 ? 'bad' : '');
+  setKpi('pkWait', fmtMs(pool.waitP95Ms ?? 0) + ' ms');
+  document.getElementById('poolPill').textContent =
+      '池 ' + (pool.active ?? 0) + '/' + (pool.max ?? 0) + ' · 队列 ' + (pool.queue ?? 0);
+
+  const labels = series.map(p => hm(p.t));
+  chartPool.setOption({
+    animation: false,
+    grid: { left: 46, right: 46, top: 30, bottom: 26 },
+    tooltip: Object.assign({ trigger: 'axis' }, tooltipCommon),
+    legend: { data: ['活跃线程', '队列积压', '拒绝/秒'], textStyle: { color: palette.muted }, right: 8, top: 0, itemWidth: 10, itemHeight: 10 },
+    xAxis: Object.assign({ type: 'category', data: labels, axisTick: { show: false } }, axisCommon),
+    yAxis: [
+      Object.assign({ type: 'value', name: '线程 / 任务', nameTextStyle: { color: palette.muted, fontSize: 10.5 }, minInterval: 1 }, axisCommon),
+      Object.assign({ type: 'value', name: '拒绝/秒', nameTextStyle: { color: palette.muted, fontSize: 10.5 }, minInterval: 1, splitLine: { show: false } }, axisCommon)
+    ],
+    series: [
+      {
+        name: '活跃线程', type: 'line', smooth: false, symbol: 'none',
+        lineStyle: { color: palette.cyan, width: 2 },
+        areaStyle: { color: 'rgba(34,211,238,.16)' },
+        data: series.map(p => p.active)
+      },
+      {
+        name: '队列积压', type: 'line', smooth: false, symbol: 'none',
+        lineStyle: { color: palette.amber, width: 2 },
+        data: series.map(p => p.queue)
+      },
+      {
+        name: '拒绝/秒', type: 'bar', yAxisIndex: 1, barWidth: '46%',
+        itemStyle: { color: palette.red },
+        data: series.map(p => p.rejected)
+      }
+    ]
+  }, true);
+
+  const stateKeys = Object.keys(states);
+  const stateVals = stateKeys.map(k => states[k]);
+  chartStates.setOption({
+    animation: false,
+    grid: { left: 96, right: 40, top: 10, bottom: 22 },
+    tooltip: Object.assign({ trigger: 'axis', axisPointer: { type: 'shadow' } }, tooltipCommon),
+    xAxis: Object.assign({ type: 'value', minInterval: 1 }, axisCommon),
+    yAxis: Object.assign({ type: 'category', data: stateKeys, axisTick: { show: false } }, axisCommon),
+    series: [{
+      type: 'bar', barWidth: '56%',
+      itemStyle: {
+        color: p => {
+          const s = stateKeys[p.dataIndex];
+          if (s === 'RUNNABLE') return palette.green;
+          if (s === 'BLOCKED') return palette.red;
+          if (s === 'WAITING') return palette.amber;
+          return palette.blue;
+        },
+        borderRadius: [0, 4, 4, 0]
+      },
+      label: { show: true, position: 'right', color: palette.muted, fontSize: 11 },
+      data: stateVals
+    }]
+  }, true);
+
+  // 只铺前 8 条：池里干活的最多就 8 个，再多全是空闲线程，反而把热点冲淡
+  const shown = threads.slice(0, 8);
+  document.getElementById('threadTable').innerHTML = shown.length ? shown.map(t => {
+    // 红色只留给"真被锁卡住"：池线程在 sleep 里轮回，栈顶一直是 sleep0，不代表卡死
+    const hot = t.state === 'BLOCKED' && t.stuckMs >= 1000;
+    const flag = hot ? '<span class="tag bad">' + Math.round(t.stuckMs) + 'ms</span>' : '<span class="tag">' + Math.round(t.stuckMs) + 'ms</span>';
+    return '<tr class="' + (t.busy ? 'busy' : '') + '">'
+      + '<td>' + t.name + (t.poolThread ? ' <span class="tag">池</span>' : '') + '</td>'
+      + '<td>' + t.state + (t.busy ? ' <span class="tag amber">执行中</span>' : '') + '</td>'
+      + '<td class="frame' + (hot ? ' hot' : '') + '">' + t.top + '</td>'
+      + '<td class="num">' + flag + '</td></tr>';
+  }).join('') : '<tr><td colspan="4" style="color:#7f8ea8">还没有采样到线程</td></tr>';
+}
+
+async function refreshConcurrency() {
+  try {
+    renderConcurrency(await (await fetch('/observe/concurrency')).json());
+  } catch (e) {
+    // 观测面异常不影响其它面板
+  }
+}
+
+refreshConcurrency();
+if (params.get('static') !== '1') {
+  setInterval(refreshConcurrency, 2000);
+}
+
 refreshTraceList();
 if (params.get('static') === '1') {
   // 静态快照只取一帧树，不轮询
@@ -472,6 +624,7 @@ if (params.get('static') === '1') {
 
 window.addEventListener('resize', () => {
   chartThroughput.resize(); chartHist.resize(); chartRoutes.resize();
+  chartPool.resize(); chartStates.resize();
 });
 </script>
 </body>
