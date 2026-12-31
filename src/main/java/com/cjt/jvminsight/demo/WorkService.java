@@ -35,6 +35,16 @@ public class WorkService {
 
     @Trace
     public int digest(byte[] payload, int rounds) {
+        return hash(payload, rounds);
+    }
+
+    /**
+     * 同类内部调用，故意提成独立方法：Spring AOP 的代理拦不住 {@code this.hash(...)}，
+     * 所以只挂 AOP 时树上没有这一层；挂上 Agent 后字节码埋点能把它记出来。
+     * 这是"同一份请求、节点数从 6 变 7"的现场。
+     */
+    @Trace
+    int hash(byte[] payload, int rounds) {
         MessageDigest digest = newDigest("SHA-256");
         for (int i = 0; i < rounds; i++) {
             digest.update(payload);

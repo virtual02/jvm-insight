@@ -1,5 +1,6 @@
 package com.cjt.jvminsight.trace;
 
+import com.cjt.jvminsight.agent.AgentHooks;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.Signature;
 import org.aspectj.lang.annotation.Around;
@@ -20,6 +21,10 @@ public class TraceAspect {
 
     @Around(value = "@annotation(trace)", argNames = "joinPoint,trace")
     public Object trace(ProceedingJoinPoint joinPoint, Trace trace) throws Throwable {
+        if (AgentHooks.instrumented()) {
+            // Agent 在场时字节码已经埋了同样的入口，切面再记一遍就是双份
+            return joinPoint.proceed();
+        }
         TraceContext context = TraceContext.current();
         if (context == null) {
             return joinPoint.proceed();

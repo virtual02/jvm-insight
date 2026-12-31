@@ -103,6 +103,15 @@
   .pk b.warn { color: var(--amber); }
   .pk b.bad { color: var(--red); }
   .thread-wrap { margin-top: 12px; max-height: 360px; overflow: auto; }
+  .flame-head { display: flex; align-items: center; gap: 14px; margin: 4px 0 8px; font-size: 11.5px; color: var(--muted); flex-wrap: wrap; }
+  .flame-legend { display: inline-flex; align-items: center; gap: 6px; }
+  .flame-legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .flame-note { margin-left: auto; }
+  .flame { position: relative; max-height: 460px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: rgba(12, 21, 36, .5); }
+  .flame-inner { position: relative; }
+  .fg { position: absolute; height: 19px; line-height: 19px; padding: 0 4px; font-size: 10.5px; color: #04121f;
+    border-radius: 3px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; cursor: default; }
+  .fg:hover { outline: 1px solid #e6f6ff; }
   .thread-wrap td { font-size: 12px; }
   .thread-wrap td.frame { font-family: Consolas, "Cascadia Mono", monospace; font-size: 11.5px; color: #9fb3cc; }
   .thread-wrap td.frame.hot { color: #fca5a5; }
@@ -218,6 +227,26 @@
         <tbody id="threadTable"></tbody>
       </table>
     </div>
+  </section>
+
+  <section class="card">
+    <h2 class="chart-title">JVM 内部<em id="jvmSub">Agent 每 20ms 采一次全进程栈，按"从我的代码进来到栈顶"折叠；堆与 GC 每秒采一次</em></h2>
+    <div class="pool-kpis">
+      <div class="pk"><span>堆使用 / 上限</span><b id="pkjHeap">—</b></div>
+      <div class="pk"><span>GC 次数（窗口）</span><b id="pkjGc">—</b></div>
+      <div class="pk"><span>GC 暂停占比</span><b id="pkjGcTime">—</b></div>
+      <div class="pk"><span>累计采样栈</span><b id="pkjSamples">—</b></div>
+      <div class="pk"><span>Agent</span><b id="pkjAgent">—</b></div>
+    </div>
+    <div class="flame-head">
+      <span class="flame-legend"><i style="background:#22d3ee"></i>demo</span>
+      <span class="flame-legend"><i style="background:#3b82f6"></i>observe / trace</span>
+      <span class="flame-legend"><i style="background:#f59e0b"></i>jdk</span>
+      <span class="flame-legend"><i style="background:#7f8ea8"></i>其它</span>
+      <span class="flame-note" id="flameNote">宽度 = 该栈占全部样本的比例</span>
+    </div>
+    <div class="flame" id="flame"><div class="empty">等待采样…</div></div>
+    <div class="chart" id="chartHeap" style="height:220px;margin-top:10px"></div>
   </section>
 </main>
 
@@ -614,6 +643,143 @@ if (params.get('static') !== '1') {
   setInterval(refreshConcurrency, 2000);
 }
 
+// ---------- JVM 内部：火焰图 + 堆 / GC ----------
+const chartHeap = echarts.init(document.getElementById('chartHeap'));
+let flameBuilt = 0;
+
+function flameColor(name) {
+  if (name.startsWith('demo.')) return '#22d3ee';
+  if (name.startsWith('observe.') || name.startsWith('trace.') || name.startsWith('concurrency.') || name.startsWith('agent.') || name.startsWith('jvm.')) return '#3b82f6';
+  if (name.startsWith('java.') || name.startsWith('jdk.') || name.startsWith('sun.')) return '#f59e0b';
+  return '#7f8ea8';
+}
+
+/**
+ * 折叠栈 → 火焰图。每一行按深度分层，宽度 = 该节点样本数 / 总样本数。
+ * 自己画而不是挂图表库：火焰图是"树 + 比例宽度"，数据已经是折叠格式，中间再加一层图表配置反而绕。
+ */
+function renderFlame(lines) {
+  const box = document.getElementById('flame');
+  if (!lines || !lines.length) {
+    box.innerHTML = '<div class="empty">还没有采到带本项目栈帧的样本（Agent 未挂或没有流量）</div>';
+    return;
+  }
+  const root = { name: '', value: 0, children: new Map() };
+  let total = 0;
+  for (const line of lines) {
+    const space = line.lastIndexOf(' ');
+    const count = parseInt(line.slice(space + 1), 10) || 0;
+    if (count <= 0) continue;
+    total += count;
+    const frames = line.slice(0, space).split(';').filter(Boolean);
+    let node = root;
+    node.value += count;
+    for (const frame of frames) {
+      let child = node.children.get(frame);
+      if (!child) {
+        child = { name: frame, value: 0, children: new Map() };
+        node.children.set(frame, child);
+      }
+      child.value += count;
+      node = child;
+    }
+  }
+  if (total === 0) {
+    box.innerHTML = '<div class="empty">样本数全是 0</div>';
+    return;
+  }
+
+  const rowHeight = 22;
+  const width = Math.max(box.clientWidth - 2, 600);
+  const rects = [];
+  let maxDepth = 0;
+  const walk = (node, depth, left) => {
+    let x = left;
+    const sorted = [...node.children.values()].sort((a, b) => b.value - a.value);
+    for (const child of sorted) {
+      const w = child.value / total * width;
+      if (w >= 0.6) {
+        rects.push({
+          name: child.name, value: child.value, depth,
+          x, w, pct: (child.value / total * 100)
+        });
+      }
+      maxDepth = Math.max(maxDepth, depth + 1);
+      walk(child, depth + 1, x);
+      x += w;
+    }
+  };
+  walk(root, 0, 0);
+
+  const parts = rects.sort((a, b) => a.depth - b.depth || a.x - b.x).map(r => {
+    const label = r.w > 70 ? r.name : '';
+    const tip = r.name + ' · ' + r.value + ' 样本 · ' + r.pct.toFixed(1) + '%';
+    return '<div class="fg" title="' + tip + '" style="left:' + r.x.toFixed(1) + 'px;top:'
+      + (r.depth * rowHeight).toFixed(0) + 'px;width:' + Math.max(r.w - 1, 1).toFixed(1)
+      + 'px;background:' + flameColor(r.name) + '">' + label + '</div>';
+  });
+  box.innerHTML = '<div class="flame-inner" style="height:' + ((maxDepth + 1) * rowHeight + 6) + 'px">'
+    + parts.join('') + '</div>';
+  flameBuilt = total;
+}
+
+function renderJvm(data) {
+  const agent = data.agent || {};
+  const heapMax = data.heapMaxMb > 0 ? data.heapMaxMb : data.heapCommittedMb;
+  document.getElementById('pkjHeap').textContent = data.heapUsedMb + ' / ' + heapMax + ' MB';
+  // 窗口合计而不是"最近一秒"：一秒里没发生 GC 不代表没 GC，单秒口径会一直闪 0
+  const windowSeries = data.series || [];
+  const gcInWindow = windowSeries.reduce((sum, p) => sum + (p.gcCount || 0), 0);
+  const gcMsInWindow = windowSeries.reduce((sum, p) => sum + (p.gcMs || 0), 0);
+  document.getElementById('pkjGc').textContent = gcInWindow + ' 次 / ' + windowSeries.length + 's';
+  document.getElementById('pkjGcTime').textContent = (gcMsInWindow / Math.max(windowSeries.length * 10, 1)).toFixed(2) + '%';
+  document.getElementById('pkjSamples').textContent = agent.samples ? agent.samples.toLocaleString() : '—';
+  const agentEl = document.getElementById('pkjAgent');
+  if (agent.active) {
+    agentEl.textContent = '已注入 ' + agent.classes + ' 类 / ' + agent.methods + ' 方法';
+    agentEl.className = '';
+  } else {
+    agentEl.textContent = '未挂';
+    agentEl.className = 'bad';
+  }
+  document.getElementById('flameNote').textContent =
+    '宽度 = 该栈占全部样本的比例 · 采样间隔 ' + (agent.intervalMs || 0) + 'ms · 不同栈 '
+    + (agent.distinctStacks || 0) + ' 条' + (agent.dropped ? ' · 丢弃 ' + agent.dropped : '');
+  renderFlame(agent.collapsed || []);
+
+  const series = data.series || [];
+  const times = series.map(p => new Date(p.atMs).toLocaleTimeString('zh-CN', { hour12: false }));
+  chartHeap.setOption({
+    animation: false,
+    grid: { left: 56, right: 52, top: 26, bottom: 24 },
+    tooltip: Object.assign({ trigger: 'axis' }, tooltipCommon),
+    legend: { data: ['堆已用 MB', '堆已提交 MB', 'GC 暂停 ms'], right: 8, top: 0, textStyle: { color: palette.muted, fontSize: 11 } },
+    xAxis: Object.assign({ type: 'category', data: times, boundaryGap: false }, axisCommon),
+    yAxis: [
+      Object.assign({ type: 'value', name: 'MB', nameTextStyle: { color: palette.muted, fontSize: 10 } }, axisCommon),
+      Object.assign({ type: 'value', name: 'GC ms', min: 0, nameTextStyle: { color: palette.muted, fontSize: 10 }, splitLine: { show: false } }, axisCommon)
+    ],
+    series: [
+      { name: '堆已用 MB', type: 'line', smooth: true, showSymbol: false, lineStyle: { width: 2, color: palette.cyan }, itemStyle: { color: palette.cyan }, areaStyle: { color: 'rgba(34,211,238,.12)' }, data: series.map(p => p.heapUsedMb) },
+      { name: '堆已提交 MB', type: 'line', smooth: true, showSymbol: false, lineStyle: { width: 1, type: 'dashed', color: palette.muted }, itemStyle: { color: palette.muted }, data: series.map(p => p.heapCommittedMb) },
+      { name: 'GC 暂停 ms', type: 'bar', yAxisIndex: 1, barWidth: '50%', itemStyle: { color: palette.amber }, data: series.map(p => p.gcMs) }
+    ]
+  }, true);
+}
+
+async function refreshJvm() {
+  try {
+    renderJvm(await (await fetch('/observe/jvm')).json());
+  } catch (e) {
+    // 观测面异常不影响其它面板
+  }
+}
+
+refreshJvm();
+if (params.get('static') !== '1') {
+  setInterval(refreshJvm, 2000);
+}
+
 refreshTraceList();
 if (params.get('static') === '1') {
   // 静态快照只取一帧树，不轮询
@@ -624,7 +790,7 @@ if (params.get('static') === '1') {
 
 window.addEventListener('resize', () => {
   chartThroughput.resize(); chartHist.resize(); chartRoutes.resize();
-  chartPool.resize(); chartStates.resize();
+  chartPool.resize(); chartStates.resize(); chartHeap.resize();
 });
 </script>
 </body>
